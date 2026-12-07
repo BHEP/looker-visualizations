@@ -1,0 +1,9 @@
+{
+  "name": "bridge",
+  "version": "1.0.0",
+  "label": "Bridge",
+  "description": "A bridge chart (waterfall) for queries with more than one dimension or measure. Plot one bar per row, one bridge per dimension, or one bridge from opening through each dimension to closing. Stack each dimension's changes between that opening and closing. Sort by dimension, value, or absolute value. Optional breakdown, totals, and per-measure roles.",
+  "author": "sxia",
+  "main": "bridge_custom_viz.js",
+  "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0Ij48cmVjdCB4PSIyIiB5PSIxMiIgd2lkdGg9IjMuNSIgaGVpZ2h0PSI4IiBmaWxsPSIjNjI2MjYyIi8+PHJlY3QgeD0iNy41IiB5PSI3IiB3aWR0aD0iMy41IiBoZWlnaHQ9IjUiIGZpbGw9IiM2MjYyNjIiLz48cmVjdCB4PSIxMyIgeT0iNyIgd2lkdGg9IjMuNSIgaGVpZ2h0PSIzIiBmaWxsPSIjNjI2MjYyIi8+PHJlY3QgeD0iMTguNSIgeT0iMTAiIHdpZHRoPSIzLjUiIGhlaWdodD0iMTAiIGZpbGw9IiM2MjYyNjIiLz48cGF0aCBkPSJNNS41IDEySDcuNU0xMSA3SDEzTTE2LjUgMTBIMTguNSIgc3Ryb2tlPSIjNjI2MjYyIiBzdHJva2Utd2lkdGg9IjEuMiIgZmlsbD0ibm9uZSIvPjwvc3ZnPg=="
+}
