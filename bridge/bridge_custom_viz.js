@@ -3,24 +3,39 @@
  * Bridge: a waterfall for queries that use more than one dimension or measure.
  *
  * Steps
- *   Auto — one bar per measure when the query has no dimension or more than one
- *   measure; otherwise one bar per row.
- *   One bar per row — each row is a change. Several dimensions are joined into
- *   the bar label. Choose which measure to plot when the query has several.
- *   One bar per measure — each measure is a step. Each dimension value becomes
- *   its own bridge (Opening, New, Lost, Closing, repeated per campus).
- *   Combined — one bridge: opening totals once, then each dimension's change
- *   measures (Toronto New, Toronto Lost, Vancouver New, Vancouver Lost), then
- *   closing totals once. Totals are summed across the dimension.
+ *   Grouped by dimension — one bridge per dimension value, and each measure is
+ *   a bar in that bridge. With no dimension this is one bridge of measures.
+ *   One bar per row — each row is a bar. Pick the value measure when the query
+ *   has several. First and last totals refer to the first and last rows.
+ *   One bar per measure — one bridge. Each measure is a single bar, summed
+ *   across every row. First and last totals refer to measures in query order.
+ *   Opening, each dimension, closing — opening totals are drawn once, then
+ *   each dimension's change measures, then closing totals once.
  *
- * Breakdown
- *   Last dimension, or a pivot, stacks every bar. Pivot totals are left out so
- *   the parts are not added twice.
+ * Stack bars by
+ *   Choose the dimension that splits each bar into segments. Pivot and change
+ *   measures are the other ways to split a bar.
  *
- * Roles
- *   Change floats on the running total. Total and subtotal are drawn from zero
- *   and the running total jumps to that bar. A calculated total can be added
- *   after each group, after the whole chart, or both.
+ * Which bars are totals
+ *   A total is drawn from zero. A change floats on the running total.
+ *   For grouped by dimension and one bar per measure, "first" and "last" are
+ *   the first and last measures (Base, New, Lost, Cumulative → first and last).
+ *   For one bar per row, they are the first and last rows.
+ *   Auto marks a bar whose name contains Total, Opening, or Closing.
+ *   A measure's Series role overrides that for one measure.
+ *
+ * Calculated total
+ *   Subtotal after each group adds a total only when the group does not already
+ *   end on one. Use it when a group is a run of changes.
+ *   Total at the end is the final running total of one continuous waterfall.
+ *   Separate bridges (restart on, or each group opens with a total) are summed.
+ *   Subtotals and a final total draws both, and skips the final bar when it
+ *   would repeat the last subtotal.
+ *
+ * Max change bars
+ *   Keeps the largest changes and rolls the smallest into Other. Totals stay.
+ *   The cap applies to each bridge: one dimension group, or the whole
+ *   opening-to-closing walk. Rank by absolute value or by value.
  */
 (function () {
   "use strict";
@@ -40,8 +55,8 @@
   const CONNECTOR = "#9AA3AD";
 
   const SELECT_DEFAULTS = {
-    br_steps: "auto",
-    br_breakdown: "auto",
+    br_steps: "grouped",
+    br_breakdown: "none",
     br_total_mode: "auto",
     br_total_match: "Total",
     br_show_total: "auto",
@@ -50,18 +65,20 @@
     br_label_angle: "auto",
     br_sort: "data",
     br_sort_dir: "asc",
+    br_other_rank: "absolute",
   };
 
   const CSS = `
-    .br-root { font-family: ${FONT}; color: ${TEXT}; height: 100%; display: flex;
-      flex-direction: column; position: relative; overflow: hidden; }
+    .br-root { font-family: ${FONT}; color: ${TEXT}; width: 100%; height: 100%;
+      min-width: 0; min-height: 0; display: flex; flex-direction: column;
+      position: relative; overflow: hidden; box-sizing: border-box; }
     .br-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 6px 12px 2px;
       font-size: 12px; flex: 0 0 auto; }
     .br-legend-item { display: inline-flex; align-items: center; gap: 6px; color: ${MUTED};
       white-space: nowrap; }
     .br-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; flex: 0 0 auto; }
-    .br-scroll { flex: 1 1 auto; overflow-x: auto; overflow-y: hidden; }
-    .br-chart { display: flex; align-items: flex-start; }
+    .br-scroll { flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; }
+    .br-chart { display: flex; align-items: flex-start; min-width: 0; }
     .br-axis { position: sticky; left: 0; background: #fff; z-index: 2; flex: 0 0 auto; }
     .br-tip { position: absolute; pointer-events: none; background: ${TEXT}; color: #fff;
       font-size: 12px; padding: 6px 8px; border-radius: 4px; z-index: 5; display: none;
@@ -320,25 +337,159 @@
     return any ? { value: sum, links: links } : null;
   }
 
-  function resolveStepsMode(config, dims, measures) {
-    const choice = (config && config.br_steps) || "auto";
-    if (choice === "dimension" || choice === "measure" || choice === "combined") return choice;
+  function resolveStepsMode(config, dims) {
+    const choice = (config && config.br_steps) || "grouped";
+    if (choice === "dimension" || choice === "measure" || choice === "combined" || choice === "grouped") return choice;
     if (!dims.length) return "measure";
-    if (measures.length > 1) return "measure";
-    return "dimension";
+    return "grouped";
   }
 
+  // Stack mode is none, pivot, measures, or dimension. field is the dimension
+  // to split bars by when mode is dimension.
   function resolveBreakdown(config, dims, stepsMode, pivots, measures) {
-    const choice = (config && config.br_breakdown) || "auto";
-    const lastOk = dims.length >= 2 &&
-      (stepsMode === "dimension" || stepsMode === "measure" || stepsMode === "combined");
-    const canStackMeasures = dims.length >= 1 && (measures || []).length >= 2;
-    if (choice === "none") return "none";
-    if (choice === "measures") return canStackMeasures ? "measures" : "none";
-    if (choice === "pivot") return pivots.length ? "pivot" : "none";
-    if (choice === "last_dimension") return lastOk ? "last_dimension" : "none";
-    if (pivots.length) return "pivot";
-    return "none";
+    const choice = (config && config.br_breakdown) || "none";
+    const byName = {};
+    dims.forEach(function (dim) { byName[dim.name] = dim; });
+    if (choice === "pivot" && pivots.length) return { mode: "pivot", field: null };
+    if (choice === "measures" && (measures || []).length >= 2 && stepsMode !== "dimension") {
+      return { mode: "measures", field: null };
+    }
+    if (choice === "last_dimension" && dims.length) {
+      return { mode: "dimension", field: dims[dims.length - 1] };
+    }
+    if (String(choice).indexOf("field:") === 0 && byName[String(choice).slice(6)]) {
+      return { mode: "dimension", field: byName[String(choice).slice(6)] };
+    }
+    if (choice === "auto" && pivots.length) return { mode: "pivot", field: null };
+    return { mode: "none", field: null };
+  }
+
+  function rankValue(step, rank) {
+    const net = stepNet(step);
+    return rank === "value" ? net : Math.abs(net);
+  }
+
+  function makeOther(steps, otherLabel) {
+    const segments = [];
+    steps.forEach(function (step) {
+      (step.segments || []).forEach(function (segment) {
+        mergeSegment(segments, {
+          key: segment.key,
+          label: segment.label,
+          value: segment.value,
+          formatted: segment.formatted,
+          color: null,
+          links: (segment.links || []).slice(),
+        });
+      });
+    });
+    const field = (steps[0] && steps[0].field) || null;
+    const unstacked = !segments.some(function (segment) { return segment.key != null; });
+    if (unstacked) {
+      const value = segments.reduce(function (sum, segment) { return sum + (Number(segment.value) || 0); }, 0);
+      const links = segments.reduce(function (all, segment) { return all.concat(segment.links || []); }, []);
+      return {
+        label: otherLabel,
+        role: "delta",
+        field: field,
+        calculated: false,
+        otherCount: steps.length,
+        segments: [{
+          key: null,
+          label: otherLabel,
+          value: value,
+          formatted: formatByField(value, field),
+          color: null,
+          links: links,
+        }],
+      };
+    }
+    finishSegments(segments, field);
+    return {
+      label: otherLabel,
+      role: "delta",
+      field: field,
+      calculated: false,
+      otherCount: steps.length,
+      segments: segments,
+    };
+  }
+
+  // Keep at most max change bars in each run between totals. The smallest
+  // become one Other bar, which counts toward the max. Totals stay put.
+  function collapseStepList(steps, max, rank, otherLabel) {
+    if (!(max > 0)) return steps;
+    const out = [];
+    let run = [];
+    function flush() {
+      if (run.length <= max) {
+        run.forEach(function (step) { out.push(step); });
+      } else {
+        const ranked = run.map(function (step, index) {
+          return { index: index, rank: rankValue(step, rank) };
+        });
+        ranked.sort(function (a, b) { return (b.rank - a.rank) || (a.index - b.index); });
+        const keep = {};
+        ranked.slice(0, Math.max(0, max - 1)).forEach(function (item) { keep[item.index] = true; });
+        const dropped = [];
+        run.forEach(function (step, index) {
+          if (keep[index]) out.push(step);
+          else dropped.push(step);
+        });
+        if (dropped.length) out.push(makeOther(dropped, otherLabel));
+      }
+      run = [];
+    }
+    steps.forEach(function (step) {
+      if (isBookendRole(step.role)) {
+        flush();
+        out.push(step);
+      } else {
+        run.push(step);
+      }
+    });
+    flush();
+    return out;
+  }
+
+  function limitColumns(groups, config) {
+    const max = parseInt(config && config.br_max_bars, 10);
+    if (!(max > 0)) return groups;
+    const rank = config && config.br_other_rank === "value" ? "value" : "absolute";
+    const otherLabel = (config && config.br_other_label && String(config.br_other_label).trim()) || "Other";
+    const oneWalk = groups.some(function (group) { return group.singleWalk; });
+    if (!oneWalk) {
+      return groups.map(function (group) {
+        return Object.assign({}, group, {
+          steps: collapseStepList(group.steps, max, rank, otherLabel),
+        });
+      });
+    }
+    return mapRuns(groups, function (run) {
+      const tagged = [];
+      run.forEach(function (group) {
+        group.steps.forEach(function (step) {
+          tagged.push(Object.assign({}, step, { _groupLabel: group.label || "" }));
+        });
+      });
+      const collapsed = collapseStepList(tagged, max, rank, otherLabel);
+      const next = [];
+      collapsed.forEach(function (step) {
+        const label = step.otherCount ? "" : (step._groupLabel || "");
+        const last = next[next.length - 1];
+        if (last && (last.label || "") === label && !step.otherCount) {
+          last.steps.push(step);
+          return;
+        }
+        next.push({
+          label: label || null,
+          pinned: false,
+          singleWalk: true,
+          steps: [step],
+        });
+      });
+      return next;
+    });
   }
 
   function segmentFromCell(cell, field, key, label) {
@@ -474,9 +625,9 @@
         let diff = 0;
         if (isValueSort(sort)) diff = compareNum(sortRank(sort, stepNet(a.step)), sortRank(sort, stepNet(b.step)), dir);
         else if (sort === "measure") diff = compareText(a.step.measureLabel || a.step.label, b.step.measureLabel || b.step.label, dir);
-        else if (sort === "dimension") diff = compareText(a.step.dimLabel || a.step.label, b.step.dimLabel || a.step.label, dir);
+        else if (sort === "dimension") diff = compareText(a.step.dimLabel || a.step.label, b.step.dimLabel || b.step.label, dir);
         else if (sort === "dimension_value") {
-          diff = compareText(a.step.dimLabel || a.step.label, b.step.dimLabel || a.step.label, dir) ||
+          diff = compareText(a.step.dimLabel || a.step.label, b.step.dimLabel || b.step.label, dir) ||
             compareNum(stepNet(a.step), stepNet(b.step), dir);
         }
         return diff || a.index - b.index;
@@ -622,14 +773,17 @@
     const dims = parsed.dims;
     const measures = parsed.measures;
     const pivots = parsed.pivots;
-    const stepsMode = resolveStepsMode(config, dims, measures);
-    const breakdown = resolveBreakdown(config, dims, stepsMode, pivots, measures);
+    const stepsMode = resolveStepsMode(config, dims);
+    const resolvedBreak = resolveBreakdown(config, dims, stepsMode, pivots, measures);
+    const breakdown = resolvedBreak.mode;
+    const stackDim = resolvedBreak.field;
     const meta = {
       stepsMode: stepsMode,
       breakdown: breakdown,
       measures: measures,
       dims: dims,
       formatField: measures[0] || null,
+      hasPivots: pivots.length > 0,
     };
 
     if (!data || !data.length) {
@@ -641,7 +795,7 @@
     if (stepsMode === "dimension" && !dims.length) {
       return blankModel(meta, {
         title: "No dimension",
-        message: "Add a dimension, or set Steps to one bar per measure.",
+        message: "Add a dimension, or set Steps to Grouped by dimension or One bar per measure.",
       });
     }
 
@@ -650,7 +804,7 @@
     const valueField = measures.find(function (measure) { return measure.name === config.br_value_measure; }) || measures[0];
 
     let stepMeasures = measures;
-    if (stepsMode === "measure" || stepsMode === "combined" || breakdown === "measures") {
+    if (stepsMode === "measure" || stepsMode === "grouped" || stepsMode === "combined" || breakdown === "measures") {
       stepMeasures = measures.filter(function (measure) {
         return (config[roleKey(measure.name)] || "auto") !== "hidden";
       });
@@ -764,9 +918,13 @@
       return [segment];
     }
 
-    if (stepsMode === "combined" || breakdown === "measures") {
-      const categoryDims = breakdown === "last_dimension" ? dims.slice(0, -1) : dims;
-      const breakDim = breakdown === "last_dimension" ? dims[dims.length - 1] : null;
+    if (stepsMode === "combined" || stepsMode === "measure" || (breakdown === "measures" && stepsMode !== "dimension")) {
+      const categoryDims = stepsMode === "measure"
+        ? []
+        : (breakdown === "measures"
+          ? dims.slice()
+          : (stackDim ? dims.filter(function (dim) { return dim.name !== stackDim.name; }) : dims.slice()));
+      const rowBreak = breakdown === "measures" ? null : stackDim;
       const buckets = bucketRows(data, categoryDims);
       const runs = [];
       stepMeasures.forEach(function (measure, index) {
@@ -782,7 +940,7 @@
             pinned: true,
             singleWalk: true,
             steps: run.items.map(function (item) {
-              return measureStep(item.measure, item.index, segmentsFor(item.measure, data, breakDim));
+              return measureStep(item.measure, item.index, segmentsFor(item.measure, data, rowBreak));
             }),
           });
           return;
@@ -822,7 +980,7 @@
             pinned: false,
             singleWalk: true,
             steps: run.items.map(function (item) {
-              const step = measureStep(item.measure, item.index, segmentsFor(item.measure, bucket.rows, breakDim));
+              const step = measureStep(item.measure, item.index, segmentsFor(item.measure, bucket.rows, rowBreak));
               step.dimLabel = bucket.label;
               if (bucket.label) {
                 step.label = bucket.label + " · " + step.measureLabel;
@@ -833,82 +991,28 @@
           });
         });
       });
-    } else if (stepsMode === "measure" && breakdown === "none") {
-      if (!dims.length) {
-        groups = [{
-          label: null,
-          steps: stepMeasures.map(function (measure, index) {
-            const segment = segmentFromCell(null, measure, null, measureLabel(measure, config));
-            data.forEach(function (row) {
-              const cell = valueCell(row, measure.name);
-              segment.value += cellNumber(cell) || 0;
-              segment.links = segment.links.concat(cellLinks(cell));
-              segment.aggregated = data.length > 1;
-            });
-            if (data.length === 1) {
-              const only = segmentFromCell(valueCell(data[0], measure.name), measure, null, segment.label);
-              return measureStep(measure, index, [only]);
-            }
-            finishSegments([segment], measure);
-            return measureStep(measure, index, [segment]);
-          }),
-        }];
-      } else {
-        groups = data.map(function (row) {
-          return {
-            label: dimLabel(row, dims),
-            steps: stepMeasures.map(function (measure, index) {
-              const segment = segmentFromCell(valueCell(row, measure.name), measure, null, measureLabel(measure, config));
-              return measureStep(measure, index, [segment]);
-            }),
-          };
-        });
-      }
-    } else if (stepsMode === "measure" && breakdown === "pivot") {
-      const rowGroups = dims.length ? data.map(function (row) { return { label: dimLabel(row, dims), rows: [row] }; }) : [{ label: null, rows: data }];
+    } else if (stepsMode === "grouped" && breakdown === "pivot") {
+      const rowGroups = dims.length
+        ? data.map(function (row) { return { label: dimLabel(row, dims), rows: [row] }; })
+        : [{ label: null, rows: data }];
       groups = rowGroups.map(function (bucket) {
         return {
           label: bucket.label,
           steps: stepMeasures.map(function (measure, index) {
-            const segments = [];
-            pivotMeta.forEach(function (pivot) {
-              bucket.rows.forEach(function (row) {
-                mergeSegment(segments, segmentFromCell(
-                  measureCell(row, measure.name, pivot.key), measure, pivot.key, pivot.label
-                ));
-              });
-            });
-            finishSegments(segments, measure);
-            return measureStep(measure, index, segments);
+            return measureStep(measure, index, segmentsFor(measure, bucket.rows, null));
           }),
         };
       });
-    } else if (stepsMode === "measure" && breakdown === "last_dimension") {
-      const breakDim = dims[dims.length - 1];
-      const groupDims = dims.slice(0, -1);
-      const buckets = [];
-      const byKey = new Map();
-      data.forEach(function (row) {
-        const key = dimKey(row, groupDims);
-        if (!byKey.has(key)) {
-          const bucket = { key: key, label: groupDims.length ? dimLabel(row, groupDims) : null, rows: [] };
-          byKey.set(key, bucket);
-          buckets.push(bucket);
-        }
-        byKey.get(key).rows.push(row);
-      });
+    } else if (stepsMode === "grouped") {
+      const categoryDims = stackDim
+        ? dims.filter(function (dim) { return dim.name !== stackDim.name; })
+        : dims.slice();
+      const buckets = categoryDims.length ? bucketRows(data, categoryDims) : [{ label: null, rows: data }];
       groups = buckets.map(function (bucket) {
         return {
           label: bucket.label,
           steps: stepMeasures.map(function (measure, index) {
-            const segments = [];
-            bucket.rows.forEach(function (row) {
-              const key = dimKey(row, [breakDim]);
-              const label = dimLabel(row, [breakDim]);
-              mergeSegment(segments, segmentFromCell(valueCell(row, measure.name), measure, key, label));
-            });
-            finishSegments(segments, measure);
-            return measureStep(measure, index, segments);
+            return measureStep(measure, index, segmentsFor(measure, bucket.rows, stackDim));
           }),
         };
       });
@@ -931,44 +1035,56 @@
           };
         }),
       }];
-    } else if (stepsMode === "dimension" && breakdown === "last_dimension") {
-      const breakDim = dims[dims.length - 1];
-      const stepDims = dims.slice(0, -1);
-      const buckets = [];
-      const byKey = new Map();
-      data.forEach(function (row) {
-        const key = dimKey(row, stepDims);
-        if (!byKey.has(key)) {
-          const bucket = { key: key, label: dimLabel(row, stepDims), rows: [] };
-          byKey.set(key, bucket);
-          buckets.push(bucket);
-        }
-        byKey.get(key).rows.push(row);
-      });
-      const labels = buckets.map(function (bucket) { return bucket.label; });
-      const stepRoles = rolesFor(labels);
-      groups = [{
-        label: null,
-        steps: buckets.map(function (bucket, index) {
-          const segments = [];
-          bucket.rows.forEach(function (row) {
-            mergeSegment(segments, segmentFromCell(
-              valueCell(row, valueField.name),
-              valueField,
-              dimKey(row, [breakDim]),
-              dimLabel(row, [breakDim])
-            ));
-          });
-          finishSegments(segments, valueField);
-          return {
-            label: bucket.label,
-            role: stepRoles[index],
+    } else if (stepsMode === "dimension" && stackDim) {
+      const categoryDims = dims.filter(function (dim) { return dim.name !== stackDim.name; });
+      if (!categoryDims.length) {
+        const segments = [];
+        data.forEach(function (row) {
+          mergeSegment(segments, segmentFromCell(
+            valueCell(row, valueField.name),
+            valueField,
+            dimKey(row, [stackDim]),
+            dimLabel(row, [stackDim])
+          ));
+        });
+        finishSegments(segments, valueField);
+        groups = [{
+          label: null,
+          steps: [{
+            label: measureLabel(valueField, config),
+            role: "delta",
             field: valueField,
             calculated: false,
             segments: segments,
-          };
-        }),
-      }];
+          }],
+        }];
+      } else {
+        const buckets = bucketRows(data, categoryDims);
+        const labels = buckets.map(function (bucket) { return bucket.label; });
+        const stepRoles = rolesFor(labels);
+        groups = [{
+          label: null,
+          steps: buckets.map(function (bucket, index) {
+            const segments = [];
+            bucket.rows.forEach(function (row) {
+              mergeSegment(segments, segmentFromCell(
+                valueCell(row, valueField.name),
+                valueField,
+                dimKey(row, [stackDim]),
+                dimLabel(row, [stackDim])
+              ));
+            });
+            finishSegments(segments, valueField);
+            return {
+              label: bucket.label,
+              role: stepRoles[index],
+              field: valueField,
+              calculated: false,
+              segments: segments,
+            };
+          }),
+        }];
+      }
     } else {
       const labels = data.map(function (row) { return dimLabel(row, dims); });
       const rowRoles = rolesFor(labels);
@@ -988,6 +1104,8 @@
 
     groups = groups.filter(function (group) { return group.steps && group.steps.length; });
     groups = sortBridge(groups, config);
+    groups = limitColumns(groups, config);
+    groups = groups.filter(function (group) { return group.steps && group.steps.length; });
     if (!groups.length) {
       return blankModel(meta, { title: "Nothing to draw", message: "The query has no bars to plot." });
     }
@@ -998,6 +1116,7 @@
       error: null,
       stepsMode: stepsMode,
       breakdown: breakdown,
+      hasPivots: pivots.length > 0,
       measures: measures,
       dims: dims,
       groups: groups,
@@ -1019,6 +1138,7 @@
             axisLabel: step.axisLabel || "",
             measureLabel: step.measureLabel || "",
             dimLabel: step.dimLabel || "",
+            otherCount: step.otherCount || 0,
             role: step.role,
             field: step.field,
             calculated: !!step.calculated,
@@ -1041,8 +1161,31 @@
   function groupEndsWithTotal(group) {
     const steps = group.steps || [];
     if (!steps.length) return true;
-    const role = steps[steps.length - 1].role;
-    return role === "total" || role === "subtotal";
+    return isBookendRole(steps[steps.length - 1].role);
+  }
+
+  function groupStartsWithTotal(group) {
+    const steps = group.steps || [];
+    return steps.length > 0 && isBookendRole(steps[0].role);
+  }
+
+  function near(a, b) {
+    return Math.abs((Number(a) || 0) - (Number(b) || 0)) <= 1e-6 * Math.max(1, Math.abs(Number(a) || 0), Math.abs(Number(b) || 0));
+  }
+
+  // A connector is a horizontal line at the running total. Draw it only when
+  // that height is an edge of both bars. A total that does not continue the
+  // walk (the next group's opening balance) would otherwise leave a line
+  // hanging off the previous total.
+  function connectorFits(prev, next) {
+    if (!prev || !next || next.breakBefore) return false;
+    const level = Number(next.levelBefore) || 0;
+    function hits(step) {
+      const top = Math.max(step.baseline, step.runningAfter);
+      const bottom = Math.min(step.baseline, step.runningAfter);
+      return near(level, top) || near(level, bottom);
+    }
+    return hits(prev) && hits(next);
   }
 
   function resolveShowTotal(groups, mode) {
@@ -1088,9 +1231,15 @@
     const multiple = groups.length > 1;
     const restart = !!settings.restart && multiple;
     const mode = resolveShowTotal(groups, settings.showTotal || "auto");
+    // Separate bridges don't share a running total: either the user restarts
+    // each group, or every group opens with its own total. A continuous
+    // opening-to-closing walk is one bridge even though it is several groups.
+    const separate = !groups.some(function (group) { return group.singleWalk; }) &&
+      (restart || (multiple && groups.every(groupStartsWithTotal)));
 
     if (mode === "group" || mode === "both") {
       groups.forEach(function (group) {
+        if (groupEndsWithTotal(group)) return;
         group.steps.push({
           label: totalLabel,
           role: "total",
@@ -1102,12 +1251,13 @@
     }
 
     let running = 0;
-    let sumEnds = 0;
+    const groupEnds = [];
     groups.forEach(function (group, groupIndex) {
       if (restart && groupIndex > 0) running = 0;
       group.steps.forEach(function (step, stepIndex) {
         step.levelBefore = running;
-        step.breakBefore = restart && groupIndex > 0 && stepIndex === 0;
+        step.breakBefore = (restart && groupIndex > 0 && stepIndex === 0) ||
+          (!group.singleWalk && groupIndex > 0 && stepIndex === 0 && isBookendRole(step.role));
         if (step.calculated) {
           step.segments = [{
             key: null,
@@ -1125,36 +1275,43 @@
         step.runningText = formatValue(step.runningAfter, step.field);
         running = step.runningAfter;
       });
-      sumEnds += running;
+      const last = group.steps[group.steps.length - 1];
+      groupEnds.push(last ? last.runningAfter : 0);
     });
 
     if (mode === "end" || mode === "both") {
-      const value = restart ? sumEnds : running;
-      const step = {
-        label: totalLabel,
-        role: "total",
-        field: model.formatField,
-        calculated: true,
-        levelBefore: value,
-        // A restarted walk has no single level to connect from. A continuous
-        // walk does: the line meets the top of this total.
-        breakBefore: !!restart,
-        segments: [{
-          key: null,
+      const value = separate
+        ? groupEnds.reduce(function (sum, end) { return sum + end; }, 0)
+        : running;
+      const lastGroup = groups[groups.length - 1];
+      const lastStep = lastGroup && lastGroup.steps[lastGroup.steps.length - 1];
+      const repeatsLast = lastStep && isBookendRole(lastStep.role) && near(lastStep.runningAfter, value);
+      if (!repeatsLast) {
+        const step = {
           label: totalLabel,
-          value: value,
-          formatted: formatValue(value, model.formatField),
-          color: null,
-          links: [],
-        }],
-      };
-      placeStep(step, 0);
-      step.valueText = step.segments[0].formatted;
-      step.runningText = formatValue(step.runningAfter, step.field);
-      groups.push({ label: null, syntheticEnd: true, steps: [step] });
+          role: "total",
+          field: model.formatField,
+          calculated: true,
+          levelBefore: value,
+          // A sum of separate bridges does not continue from the last bar.
+          breakBefore: !!separate,
+          segments: [{
+            key: null,
+            label: totalLabel,
+            value: value,
+            formatted: formatValue(value, model.formatField),
+            color: null,
+            links: [],
+          }],
+        };
+        placeStep(step, 0);
+        step.valueText = step.segments[0].formatted;
+        step.runningText = formatValue(step.runningAfter, step.field);
+        groups.push({ label: null, syntheticEnd: true, steps: [step] });
+      }
     }
 
-    return { groups: groups, showTotal: mode, restart: restart };
+    return { groups: groups, showTotal: mode, restart: restart, separate: separate };
   }
 
   function niceNum(range, round) {
@@ -1277,22 +1434,20 @@
   function baseOptions() {
     return {
       br_steps: {
-        section: "Data", order: 1, type: "string", display: "select", label: "Steps", default: "auto",
+        section: "Data", order: 1, type: "string", display: "select", label: "Steps", default: "grouped",
         values: [
-          { Auto: "auto" },
+          { "Grouped by dimension": "grouped" },
           { "One bar per row": "dimension" },
           { "One bar per measure": "measure" },
-          { "Opening, then each dimension, then closing": "combined" },
+          { "Opening, each dimension, closing": "combined" },
         ],
       },
       br_breakdown: {
-        section: "Data", order: 2, type: "string", display: "select", label: "Stack bars by", default: "auto",
+        section: "Data", order: 2, type: "string", display: "select", label: "Stack bars by", default: "none",
         values: [
-          { Auto: "auto" },
           { None: "none" },
-          { "Last dimension": "last_dimension" },
-          { Pivot: "pivot" },
           { "Change measures": "measures" },
+          { Pivot: "pivot" },
         ],
       },
       br_value_measure: {
@@ -1302,12 +1457,12 @@
       br_total_mode: {
         section: "Data", order: 4, type: "string", display: "select", label: "Which bars are totals", default: "auto",
         values: [
-          { "Auto (label says Total)": "auto" },
-          { "All bars are changes": "none" },
-          { "First bar is a total": "first" },
-          { "Last bar is a total": "last" },
+          { "Auto (Total, Opening, or Closing)": "auto" },
+          { "Every bar is a change": "none" },
+          { "First measure or row is a total": "first" },
+          { "Last measure or row is a total": "last" },
           { "First and last are totals": "first_last" },
-          { "Label contains…": "label" },
+          { "Name contains…": "label" },
         ],
       },
       br_total_match: {
@@ -1331,14 +1486,28 @@
         section: "Data", order: 8, type: "string", display: "select", label: "Sort direction", default: "asc",
         values: [{ Ascending: "asc" }, { Descending: "desc" }],
       },
+      br_max_bars: {
+        section: "Data", order: 9, type: "string", label: "Max change bars",
+        placeholder: "All",
+      },
+      br_other_rank: {
+        section: "Data", order: 10, type: "string", display: "select", label: "Group smallest by", default: "absolute",
+        values: [
+          { "Absolute value": "absolute" },
+          { Value: "value" },
+        ],
+      },
+      br_other_label: {
+        section: "Data", order: 11, type: "string", label: "Other label", default: "Other", placeholder: "Other",
+      },
       br_show_total: {
         section: "Plot", order: 1, type: "string", display: "select", label: "Calculated total", default: "auto",
         values: [
           { Auto: "auto" },
           { Off: "off" },
-          { "After each group": "group" },
-          { "After the chart": "end" },
-          { "After each group and the chart": "both" },
+          { "Subtotal after each group": "group" },
+          { "Total at the end": "end" },
+          { "Subtotals and a final total": "both" },
         ],
       },
       br_total_label: {
@@ -1370,10 +1539,18 @@
     };
   }
 
-  function ensureConfig(config, measures) {
+  function ensureConfig(config, measures, dims) {
+    if (config.br_steps == null || config.br_steps === "" || config.br_steps === "auto") config.br_steps = "grouped";
+    if (config.br_breakdown == null || config.br_breakdown === "" || config.br_breakdown === "auto") {
+      config.br_breakdown = "none";
+    }
+    if (config.br_breakdown === "last_dimension" && dims && dims.length) {
+      config.br_breakdown = "field:" + dims[dims.length - 1].name;
+    }
     Object.keys(SELECT_DEFAULTS).forEach(function (key) {
       if (config[key] == null || config[key] === "") config[key] = SELECT_DEFAULTS[key];
     });
+    if (config.br_other_label == null || String(config.br_other_label).trim() === "") config.br_other_label = "Other";
     if (config.br_restart == null) config.br_restart = false;
     if (config.br_connectors == null) config.br_connectors = true;
     if (config.br_hide_legend == null) config.br_hide_legend = false;
@@ -1403,6 +1580,26 @@
     options.br_total_match.hidden = config.br_total_mode !== "label";
     options.br_restart.hidden = model.stepsMode === "combined" || model.breakdown === "measures" || model.groups.length < 2;
     options.br_sort_dir.hidden = (config.br_sort || "data") === "data";
+    const limitOn = parseInt(config.br_max_bars, 10) > 0;
+    options.br_other_rank.hidden = !limitOn;
+    options.br_other_label.hidden = !limitOn;
+    const stackValues = [];
+    function pushStack(label, value) {
+      const entry = {};
+      entry[label] = value;
+      stackValues.push(entry);
+    }
+    pushStack("None", "none");
+    const usedLabels = { None: true };
+    (model.dims || []).forEach(function (dim) {
+      let label = dim.label_short || dim.label || dim.name;
+      if (usedLabels[label]) label = label + " (" + dim.name + ")";
+      usedLabels[label] = true;
+      pushStack(label, "field:" + dim.name);
+    });
+    if ((model.measures || []).length >= 2 || config.br_breakdown === "measures") pushStack("Change measures", "measures");
+    if (model.hasPivots || config.br_breakdown === "pivot") pushStack("Pivot", "pivot");
+    options.br_breakdown.values = stackValues;
     const stacked = model.seriesLegend.length > 0;
     options.br_up_color.hidden = stacked;
     options.br_down_color.hidden = stacked;
@@ -1463,8 +1660,9 @@
       ? Math.ceil(Math.max.apply(null, tickLabels.map(function (label) { return textWidth(label, 11); })) + 16)
       : 8;
 
-    const width = (element && element.clientWidth) || root.clientWidth || 800;
-    const height = (element && element.clientHeight) || root.clientHeight || 420;
+    const rect = element && element.getBoundingClientRect ? element.getBoundingClientRect() : { width: 0, height: 0 };
+    const width = (element && element.clientWidth) || rect.width || root.clientWidth || 800;
+    const height = (element && element.clientHeight) || rect.height || root.clientHeight || 420;
     const items = config.br_hide_legend ? [] : legendItems(groups, model, config);
     let legendH = 0;
     if (items.length && !config.br_hide_legend) {
@@ -1482,11 +1680,16 @@
     const plotPadL = 8;
     const plotPadR = 8;
     const plotBudget = Math.max(80, width - axisW);
-    let colW = Math.floor((plotBudget - plotPadL - plotPadR - nGaps * gapW) / Math.max(1, flat.length));
-    if (colW < 34) colW = 34;
-    const barW = Math.max(6, Math.min(colW * 0.7, 64));
+    const minCol = 18;
+    const inner = Math.max(minCol, plotBudget - plotPadL - plotPadR - nGaps * gapW);
+    let colW = Math.floor(inner / Math.max(1, flat.length));
+    let scrolls = false;
+    if (colW < minCol) {
+      colW = minCol;
+      scrolls = true;
+    }
+    const barW = Math.max(3, Math.floor(colW * 0.72));
     const plotW = plotPadL + flat.length * colW + nGaps * gapW + plotPadR;
-    const scrolls = axisW + plotW > width + 1;
 
     const labelMode = config.br_labels || "all";
     const labelsOn = labelMode !== "off";
@@ -1494,20 +1697,26 @@
     const showGroups = config.br_group_labels !== false && labeledGroups.length > 0 &&
       labeledGroups.some(function (group) { return group.steps.length > 1; }) &&
       (labeledGroups.length > 1 || groups.some(function (group) { return group.singleWalk; }));
-    function axisText(step) {
-      if (showGroups && step.axisLabel) return step.axisLabel;
-      return step.label || "";
+    function stepAxisLines(step) {
+      if (step.dimLabel && step.measureLabel) return [String(step.dimLabel), String(step.measureLabel)];
+      return [step.label || ""];
     }
-    const stepLabels = flat.map(function (item) { return axisText(item.step); });
+    const axisLines = flat.map(function (item) { return stepAxisLines(item.step); });
+    const flatLines = [];
+    let maxLines = 1;
+    axisLines.forEach(function (lines) {
+      maxLines = Math.max(maxLines, lines.length);
+      lines.forEach(function (line) { flatLines.push(line); });
+    });
     const fontSize = 11;
-    const angle = chooseAngle(stepLabels, colW, fontSize, config.br_label_angle || "auto");
+    const angle = chooseAngle(flatLines, colW, fontSize, config.br_label_angle || "auto");
     const groupH = showGroups ? 34 : 0;
-    const chartH = Math.max(180, height - legendH - (scrolls ? 16 : 0));
+    const chartH = Math.max(96, height - legendH - (scrolls ? 14 : 0));
     const stepLabelH = Math.min(
-      angleHeight(stepLabels, angle, fontSize),
-      Math.max(24, Math.round((chartH - groupH) * 0.38))
+      angleHeight(flatLines, angle, fontSize) + (maxLines - 1) * (fontSize + 4),
+      Math.max(28, Math.round((chartH - groupH) * 0.42))
     );
-    const plotH = chartH - stepLabelH - groupH;
+    const plotH = Math.max(48, chartH - stepLabelH - groupH);
     const hasNeg = flat.some(function (item) { return item.step.yLow < -1e-9; });
     const plotTop = labelsOn ? 20 : 8;
     const plotBottom = plotH - (labelsOn && hasNeg ? 16 : 4);
@@ -1530,7 +1739,8 @@
     }
 
     const scroll = el("div", "br-scroll", root);
-    const row = el("div", "br-chart", scroll, { width: (axisW + plotW) + "px", height: chartH + "px" });
+    const rowH = plotH + stepLabelH + groupH;
+    const row = el("div", "br-chart", scroll, { width: (axisW + plotW) + "px", height: rowH + "px" });
     const axisWrap = el("div", "br-axis", row, { width: axisW + "px", height: plotH + "px" });
     const axis = svgEl("svg", { width: axisW, height: plotH }, axisWrap);
     if (showTicks) {
@@ -1560,8 +1770,9 @@
     const showConnectors = config.br_connectors !== false;
     if (showConnectors) {
       flat.forEach(function (item, index) {
-        if (!index || item.step.breakBefore) return;
+        if (!index) return;
         const prev = flat[index - 1].step;
+        if (!connectorFits(prev, item.step)) return;
         const y = Math.round(yOf(item.step.levelBefore)) + 0.5;
         svgEl("line", {
           x1: prev.barX + barW, x2: item.step.barX, y1: y, y2: y,
@@ -1647,19 +1858,27 @@
       });
     }
 
-    flat.forEach(function (item) {
+    flat.forEach(function (item, index) {
       const step = item.step;
+      const lines = axisLines[index];
+      const anchorX = step.barX + barW / 2;
       const text = svgEl("text", {
-        x: step.barX + barW / 2,
+        x: anchorX,
         y: angle === 0 ? plotH + fontSize + 2 : plotH + 4,
         "font-size": fontSize,
         fill: TEXT,
         "font-family": FONT,
         "text-anchor": angle === 0 ? "middle" : "end",
       }, plot);
-      if (angle) text.setAttribute("transform", "rotate(" + (-angle) + " " + (step.barX + barW / 2) + " " + (plotH + 4) + ")");
-      text.textContent = axisText(step);
-      svgEl("title", {}, text).textContent = step.label || axisText(step);
+      if (angle) text.setAttribute("transform", "rotate(" + (-angle) + " " + anchorX + " " + (plotH + 4) + ")");
+      if (lines.length < 2) {
+        text.textContent = lines[0] || "";
+      } else {
+        lines.forEach(function (line, lineIndex) {
+          svgEl("tspan", { x: anchorX, dy: lineIndex === 0 ? "0" : "1.2em" }, text).textContent = line;
+        });
+      }
+      svgEl("title", {}, text).textContent = step.label || lines.join(" · ");
     });
 
     if (showGroups) {
@@ -1705,6 +1924,10 @@
           strong.textContent = segment.formatted || "";
         });
       }
+      if (item.step.otherCount) {
+        const note = el("div", null, tip, { color: "#D5D8DC" });
+        note.textContent = "Smallest " + item.step.otherCount + " bars, grouped together";
+      }
       const net = el("div", null, tip);
       net.textContent = (item.step.segments.length > 1 ? "Net: " : "Value: ") + (item.step.valueText || "");
       const running = el("div", null, tip, { color: "#D5D8DC" });
@@ -1743,12 +1966,35 @@
 
     create: function (element) {
       element.innerHTML = "";
+      element.style.width = "100%";
+      element.style.height = "100%";
+      element.style.overflow = "hidden";
       const style = document.createElement("style");
       style.textContent = CSS;
       element.appendChild(style);
       this._root = el("div", "br-root", element);
       this._optionSig = null;
       this._uid = "br" + Math.floor(Math.random() * 1e9).toString(36);
+      const self = this;
+      if (typeof ResizeObserver !== "undefined") {
+        if (this._observer) this._observer.disconnect();
+        this._observer = new ResizeObserver(function () {
+          const box = self._render;
+          if (!box || self._resizing) return;
+          const w = element.clientWidth;
+          const h = element.clientHeight;
+          if (Math.abs(w - box.width) < 2 && Math.abs(h - box.height) < 2) return;
+          self._resizing = true;
+          try {
+            box.width = w;
+            box.height = h;
+            renderChart(self._root, element, box.laid, box.model, box.config, self._uid);
+          } finally {
+            self._resizing = false;
+          }
+        });
+        this._observer.observe(element);
+      }
     },
 
     updateAsync: function (data, element, config, queryResponse, details, done) {
@@ -1757,9 +2003,10 @@
       config = config || {};
       try {
         const fields = readFields(queryResponse, config);
-        ensureConfig(config, fields.measures);
+        ensureConfig(config, fields.measures, fields.dims);
         const model = buildModel(data, queryResponse, config);
         if (model.error) {
+          this._render = null;
           this.addError({ title: model.error.title, message: model.error.message });
           this._root.innerHTML = "";
           el("div", "br-empty", this._root).textContent = model.error.message;
@@ -1773,6 +2020,13 @@
           totalLabel: config.br_total_label,
           formatValue: formatByField,
         });
+        this._render = {
+          laid: laid,
+          model: model,
+          config: config,
+          width: element.clientWidth,
+          height: element.clientHeight,
+        };
         renderChart(this._root, element, laid, model, config, this._uid);
       } catch (err) {
         this.addError({ title: "Couldn't draw the bridge", message: String(err && err.message ? err.message : err) });
@@ -1784,8 +2038,12 @@
       const sig = [
         model.stepsMode,
         model.breakdown,
+        model.hasPivots ? "pivot" : "",
         config.br_total_mode,
         config.br_sort,
+        config.br_steps || "",
+        config.br_breakdown || "",
+        config.br_max_bars || "",
         model.measures.map(function (measure) { return measure.name; }).join("|"),
         model.dims.map(function (dim) { return dim.name; }).join("|"),
         model.groups.length,
@@ -1798,6 +2056,7 @@
 
     _buildModel: buildModel,
     _layoutModel: layoutModel,
+    _connectorFits: connectorFits,
     _applyValueFormat: applyValueFormat,
     _readFields: readFields,
   });
