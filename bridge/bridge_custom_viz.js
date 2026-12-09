@@ -36,6 +36,10 @@
  *   Keeps the largest changes and rolls the smallest into Other. Totals stay.
  *   The cap applies to each bridge: one dimension group, or the whole
  *   opening-to-closing walk. Rank by absolute value or by value.
+ *
+ * Bar break
+ *   Skips a wide middle of the value axis so small bars and the tops of tall
+ *   bars are both readable. Auto finds the gap. Break from / Break to sets it.
  */
 (function () {
   "use strict";
@@ -66,6 +70,7 @@
     br_sort: "data",
     br_sort_dir: "asc",
     br_other_rank: "absolute",
+    br_bar_break: "off",
   };
 
   const CSS = `
@@ -918,6 +923,63 @@
       return [segment];
     }
 
+    // A Total measure makes each dimension its own bridge. The change
+    // measures in that bucket become one stacked bar instead of a step each.
+    function collapseBucketSteps(steps) {
+      const hasTotal = steps.some(function (step) { return isBookendRole(step.role); });
+      if (!hasTotal) return steps;
+      const out = [];
+      let run = [];
+      function flush() {
+        const source = run.filter(function (step) { return Math.abs(stepNet(step)) > 1e-9; });
+        if (source.length === 1) out.push(source[0]);
+        else if (source.length > 1) {
+          out.push({
+            label: "Changes",
+            axisLabel: "Changes",
+            role: "delta",
+            field: source[0].field,
+            calculated: false,
+            segments: source.map(function (step) {
+              const value = stepNet(step);
+              const links = [];
+              (step.segments || []).forEach(function (segment) {
+                (segment.links || []).forEach(function (link) { links.push(link); });
+              });
+              return {
+                key: step.field ? step.field.name : step.label,
+                label: step.measureLabel || step.label,
+                value: value,
+                formatted: formatByField(value, step.field),
+                color: null,
+                links: links,
+              };
+            }),
+          });
+        }
+        run = [];
+      }
+      steps.forEach(function (step) {
+        if (isBookendRole(step.role)) {
+          flush();
+          if (Math.abs(stepNet(step)) > 1e-9) out.push(step);
+        } else {
+          run.push(step);
+        }
+      });
+      flush();
+      return out;
+    }
+
+    function groupedBucket(bucket, steps) {
+      const hasTotal = steps.some(function (step) { return isBookendRole(step.role); });
+      return {
+        label: bucket.label,
+        independent: hasTotal,
+        steps: collapseBucketSteps(steps),
+      };
+    }
+
     if (stepsMode === "combined" || stepsMode === "measure" || (breakdown === "measures" && stepsMode !== "dimension")) {
       const categoryDims = stepsMode === "measure"
         ? []
@@ -996,12 +1058,9 @@
         ? data.map(function (row) { return { label: dimLabel(row, dims), rows: [row] }; })
         : [{ label: null, rows: data }];
       groups = rowGroups.map(function (bucket) {
-        return {
-          label: bucket.label,
-          steps: stepMeasures.map(function (measure, index) {
-            return measureStep(measure, index, segmentsFor(measure, bucket.rows, null));
-          }),
-        };
+        return groupedBucket(bucket, stepMeasures.map(function (measure, index) {
+          return measureStep(measure, index, segmentsFor(measure, bucket.rows, null));
+        }));
       });
     } else if (stepsMode === "grouped") {
       const categoryDims = stackDim
@@ -1009,12 +1068,9 @@
         : dims.slice();
       const buckets = categoryDims.length ? bucketRows(data, categoryDims) : [{ label: null, rows: data }];
       groups = buckets.map(function (bucket) {
-        return {
-          label: bucket.label,
-          steps: stepMeasures.map(function (measure, index) {
-            return measureStep(measure, index, segmentsFor(measure, bucket.rows, stackDim));
-          }),
-        };
+        return groupedBucket(bucket, stepMeasures.map(function (measure, index) {
+          return measureStep(measure, index, segmentsFor(measure, bucket.rows, stackDim));
+        }));
       });
     } else if (stepsMode === "dimension" && breakdown === "pivot") {
       const labels = data.map(function (row) { return dimLabel(row, dims); });
@@ -1132,6 +1188,7 @@
         syntheticEnd: group.syntheticEnd || false,
         pinned: !!group.pinned,
         singleWalk: !!group.singleWalk,
+        independent: !!group.independent,
         steps: group.steps.map(function (step) {
           return {
             label: step.label,
@@ -1235,7 +1292,8 @@
     // each group, or every group opens with its own total. A continuous
     // opening-to-closing walk is one bridge even though it is several groups.
     const separate = !groups.some(function (group) { return group.singleWalk; }) &&
-      (restart || (multiple && groups.every(groupStartsWithTotal)));
+      (restart || groups.some(function (group) { return group.independent; }) ||
+        (multiple && groups.every(groupStartsWithTotal)));
 
     if (mode === "group" || mode === "both") {
       groups.forEach(function (group) {
@@ -1253,10 +1311,11 @@
     let running = 0;
     const groupEnds = [];
     groups.forEach(function (group, groupIndex) {
-      if (restart && groupIndex > 0) running = 0;
+      const reset = (restart || group.independent) && groupIndex > 0 && !group.singleWalk;
+      if (reset) running = 0;
       group.steps.forEach(function (step, stepIndex) {
         step.levelBefore = running;
-        step.breakBefore = (restart && groupIndex > 0 && stepIndex === 0) ||
+        step.breakBefore = (reset && stepIndex === 0) ||
           (!group.singleWalk && groupIndex > 0 && stepIndex === 0 && isBookendRole(step.role));
         if (step.calculated) {
           step.segments = [{
@@ -1342,6 +1401,189 @@
       ticks.push(Math.abs(value) < step * 1e-9 ? 0 : value);
     }
     return { min: min, max: max, step: step, ticks: ticks };
+  }
+
+  function mergeIntervals(intervals) {
+    const sorted = intervals.filter(function (item) {
+      return item && item[1] > item[0];
+    }).map(function (item) {
+      return [item[0], item[1]];
+    }).sort(function (a, b) {
+      return a[0] - b[0] || a[1] - b[1];
+    });
+    const out = [];
+    sorted.forEach(function (item) {
+      const last = out[out.length - 1];
+      if (!last || item[0] > last[1]) out.push(item);
+      else last[1] = Math.max(last[1], item[1]);
+    });
+    return out;
+  }
+
+  // The largest gap that sits between two occupied bands, not against the
+  // ends of the axis. A gap has to be a real share of the scale or the break
+  // would only hide a sliver.
+  function largestInteriorGap(intervals, min, max) {
+    const span = max - min;
+    if (!(span > 0)) return null;
+    const merged = mergeIntervals(intervals);
+    let cursor = min;
+    let best = null;
+    function consider(low, high) {
+      if (!(high > low)) return;
+      if (low <= min + span * 0.02) return;
+      if (high >= max - span * 0.02) return;
+      const size = high - low;
+      if (size < span * 0.28) return;
+      if (!best || size > best.size) best = { low: low, high: high, size: size };
+    }
+    merged.forEach(function (item) {
+      const lo = Math.max(min, item[0]);
+      const hi = Math.min(max, item[1]);
+      if (lo > cursor) consider(cursor, lo);
+      if (hi > cursor) cursor = hi;
+    });
+    if (cursor < max) consider(cursor, max);
+    return best;
+  }
+
+  function magnitudeSplit(magnitudes) {
+    const values = magnitudes.filter(function (value) { return value > 0; }).sort(function (a, b) { return a - b; });
+    let best = null;
+    for (let i = 0; i < values.length - 1; i++) {
+      const small = values[i];
+      const large = values[i + 1];
+      if (!(large >= small * 4)) continue;
+      if (!best || large / small > best.large / best.small) best = { small: small, large: large };
+    }
+    return best;
+  }
+
+  function snapInside(value, step, direction, low, high) {
+    if (!(step > 0)) return value;
+    const snapped = direction > 0
+      ? Math.ceil((value - step * 1e-9) / step) * step
+      : Math.floor((value + step * 1e-9) / step) * step;
+    if (snapped < low || snapped > high) return value;
+    return Math.abs(snapped) < step * 1e-9 ? 0 : snapped;
+  }
+
+  // Auto break: skip a wide empty band, or cut through bars that are much
+  // taller than the small ones while keeping the small bars and the tops.
+  function detectAxisBreak(min, max, segments) {
+    const span = max - min;
+    if (!(span > 0) || !segments || !segments.length) return null;
+    const ink = segments.map(function (segment) { return [segment.lo, segment.hi]; });
+    const hole = largestInteriorGap(ink, min, max);
+    if (hole) return hole;
+    const split = magnitudeSplit(segments.map(function (segment) { return Math.abs(segment.value); }));
+    if (!split) return null;
+    const small = [];
+    const large = [];
+    segments.forEach(function (segment) {
+      if (Math.abs(segment.value) >= split.large * 0.99) large.push(segment);
+      else small.push(segment);
+    });
+    if (!small.length || !large.length) return null;
+    // Small slices sitting on a tall base: compress everything below them into the foot.
+    let detailFloor = Infinity;
+    small.forEach(function (segment) { detailFloor = Math.min(detailFloor, segment.lo); });
+    if (detailFloor - min >= span * 0.35 && max - detailFloor >= span * 0.12) {
+      return { low: detailFloor, high: detailFloor, size: detailFloor - min };
+    }
+    const head = Math.max(split.small * 2, span * 0.06);
+    const anchors = small.map(function (segment) { return [segment.lo, segment.hi]; });
+    let smallTop = min;
+    small.forEach(function (segment) { smallTop = Math.max(smallTop, segment.hi); });
+    large.forEach(function (segment) {
+      // The base of a tall bar is already covered when it grows out of the small bars.
+      if (segment.lo > smallTop + head * 0.25) {
+        anchors.push([segment.lo, Math.min(segment.hi, segment.lo + head)]);
+      }
+      anchors.push([Math.max(segment.lo, segment.hi - head), segment.hi]);
+    });
+    return largestInteriorGap(anchors, min, max);
+  }
+
+  function polishBreak(min, max, gap) {
+    if (!gap) return null;
+    const span = max - min;
+    if (!(gap.high > gap.low + span * 0.02)) {
+      const step = niceNum(Math.max((gap.low - min) / 4, span * 0.02), true) || 1;
+      let edge = snapInside(gap.low, step, -1, min + span * 0.05, gap.low);
+      if (!(edge > min + span * 0.2 && edge < max - span * 0.08)) return null;
+      return { low: edge, high: edge };
+    }
+    const lowStep = niceNum(Math.max(gap.low - min, span * 0.04) / 3, true) || 1;
+    const highStep = niceNum(Math.max(max - gap.high, span * 0.04) / 3, true) || 1;
+    let low = snapInside(gap.low, lowStep, 1, gap.low, gap.high);
+    let high = snapInside(gap.high, highStep, -1, low, gap.high);
+    if (!(high > low) || high - low < span * 0.22) return null;
+    return { low: low, high: high };
+  }
+
+  function resolveAxisBreak(min, max, segments, config) {
+    const mode = (config && config.br_bar_break) || "off";
+    if (mode === "off") return null;
+    if (!(max > min)) return null;
+    const userLow = parseNum(config && config.br_break_from);
+    const userHigh = parseNum(config && config.br_break_to);
+    if (userLow != null && userHigh != null && userHigh > userLow && userLow > min && userHigh < max) {
+      return { low: userLow, high: userHigh };
+    }
+    return polishBreak(min, max, detectAxisBreak(min, max, segments));
+  }
+
+  function createYScale(scale, brk, plotTop, plotBottom) {
+    const plotSpan = plotBottom - plotTop;
+    if (!brk || !(plotSpan > 70) || !(scale.max > scale.min)) {
+      return {
+        break: null,
+        yOf: function (value) {
+          const clamped = Math.max(scale.min, Math.min(scale.max, value));
+          return plotBottom - ((clamped - scale.min) / (scale.max - scale.min)) * plotSpan;
+        },
+      };
+    }
+    // A short foot under the cut, then a narrow zigzag, then the detailed range.
+    const stub = Math.max(24, Math.min(32, plotSpan * 0.11));
+    const gap = 10;
+    const yLowEdge = plotBottom - stub;
+    const yHighEdge = yLowEdge - gap;
+    return {
+      break: { low: brk.low, high: brk.high, yLowEdge: yLowEdge, yHighEdge: yHighEdge },
+      yOf: function (value, side) {
+        if (side === "low" && near(value, brk.low)) return yLowEdge;
+        if (side === "high" && near(value, brk.high)) return yHighEdge;
+        if (value <= brk.low) {
+          const t = (brk.low - scale.min) > 0 ? (value - scale.min) / (brk.low - scale.min) : 0;
+          return plotBottom - Math.max(0, Math.min(1, t)) * stub;
+        }
+        if (value >= brk.high) {
+          const t = (scale.max - brk.high) > 0 ? (value - brk.high) / (scale.max - brk.high) : 0;
+          return yHighEdge - Math.max(0, Math.min(1, t)) * (yHighEdge - plotTop);
+        }
+        const t = (brk.high - brk.low) > 0 ? (value - brk.low) / (brk.high - brk.low) : 0;
+        return yLowEdge - Math.max(0, Math.min(1, t)) * gap;
+      },
+    };
+  }
+
+  function breakTicks(scale, brk) {
+    const ticks = [];
+    if (scale.min <= brk.low) ticks.push(Math.abs(scale.min) < 1e-9 ? 0 : scale.min);
+    const upperSpan = Math.max(scale.max - brk.high, scale.step || 1);
+    const step = niceNum(Math.max(upperSpan / 6, (scale.step || 1) / 8), true) || scale.step || 1;
+    let value = Math.ceil((brk.high / step) - 1e-9) * step;
+    if (value > brk.high + step * 0.2) ticks.push(brk.high);
+    if (value < brk.high - 1e-9) value = brk.high;
+    for (; value <= scale.max + step * 1e-6; value += step) {
+      const next = Math.abs(value) < step * 1e-9 ? 0 : value;
+      if (!ticks.some(function (tick) { return near(tick, next); })) ticks.push(next);
+    }
+    if (!ticks.some(function (tick) { return near(tick, scale.max); }) && scale.max > brk.high) ticks.push(scale.max);
+    ticks.sort(function (a, b) { return a - b; });
+    return { ticks: ticks, step: step };
   }
 
   function formatTick(value, kind, step) {
@@ -1527,6 +1769,16 @@
       br_y_labels: { section: "Y", order: 2, type: "boolean", label: "Show axis values", default: true },
       br_y_min: { section: "Y", order: 3, type: "string", label: "Min", placeholder: "Auto", display_size: "half" },
       br_y_max: { section: "Y", order: 4, type: "string", label: "Max", placeholder: "Auto", display_size: "half" },
+      br_bar_break: {
+        section: "Y", order: 5, type: "string", display: "select", label: "Bar break", default: "off",
+        values: [{ Off: "off" }, { Auto: "auto" }],
+      },
+      br_break_from: {
+        section: "Y", order: 6, type: "string", label: "Break from", placeholder: "Auto", display_size: "half",
+      },
+      br_break_to: {
+        section: "Y", order: 7, type: "string", label: "Break to", placeholder: "Auto", display_size: "half",
+      },
       br_label_angle: {
         section: "X", order: 1, type: "string", display: "select", label: "Label angle", default: "auto",
         values: [{ Auto: "auto" }, { Horizontal: "flat" }, { Angled: "angled" }, { Vertical: "vertical" }],
@@ -1583,6 +1835,9 @@
     const limitOn = parseInt(config.br_max_bars, 10) > 0;
     options.br_other_rank.hidden = !limitOn;
     options.br_other_label.hidden = !limitOn;
+    const breakOn = (config.br_bar_break || "off") !== "off";
+    options.br_break_from.hidden = !breakOn;
+    options.br_break_to.hidden = !breakOn;
     const stackValues = [];
     function pushStack(label, value) {
       const entry = {};
@@ -1654,8 +1909,29 @@
       userMax = swap;
     }
     const scale = buildScale(Math.min.apply(null, ys), Math.max.apply(null, ys), userMin, userMax);
+    const breakSegments = [];
+    flat.forEach(function (item) {
+      (item.step.segments || []).forEach(function (segment) {
+        const lo = Math.min(segment.y0, segment.y1);
+        const hi = Math.max(segment.y0, segment.y1);
+        if (hi - lo > 1e-9) {
+          breakSegments.push({ lo: lo, hi: hi, value: Math.abs(Number(segment.value) || (hi - lo)) });
+        }
+      });
+    });
+    const axisBreak = resolveAxisBreak(scale.min, scale.max, breakSegments, config);
+    if (axisBreak) {
+      const dataMax = Math.max.apply(null, ys);
+      const upperSpan = Math.max(dataMax - axisBreak.high, 1);
+      const tightStep = niceNum(Math.max(upperSpan / 6, 1), true) || 1;
+      const tightMax = Math.ceil((dataMax / tightStep) - 1e-9) * tightStep;
+      if (tightMax > axisBreak.high && tightMax < scale.max) scale.max = tightMax;
+    }
+    const broken = axisBreak ? breakTicks(scale, axisBreak) : null;
+    const axisTicks = broken ? broken.ticks : scale.ticks.slice();
+    const tickStep = broken ? broken.step : scale.step;
     const showTicks = config.br_y_labels !== false;
-    const tickLabels = scale.ticks.map(function (tick) { return showTicks ? formatTick(tick, kind, scale.step) : ""; });
+    const tickLabels = axisTicks.map(function (tick) { return showTicks ? formatTick(tick, kind, tickStep) : ""; });
     const axisW = showTicks
       ? Math.ceil(Math.max.apply(null, tickLabels.map(function (label) { return textWidth(label, 11); })) + 16)
       : 8;
@@ -1733,9 +2009,46 @@
       group.px1 = cursor;
     });
 
-    function yOf(value) {
-      const clamped = Math.max(scale.min, Math.min(scale.max, value));
-      return plotBottom - ((clamped - scale.min) / (scale.max - scale.min)) * (plotBottom - plotTop);
+    const yScale = createYScale(scale, axisBreak, plotTop, plotBottom);
+    const yBreak = yScale.break;
+    function yOf(value) { return yScale.yOf(value); }
+    function barPieces(lo, hi) {
+      if (!yBreak || hi <= yBreak.low || lo >= yBreak.high) return [[lo, hi]];
+      const pieces = [];
+      if (lo < yBreak.low) pieces.push([lo, Math.min(hi, yBreak.low)]);
+      if (hi > yBreak.high) pieces.push([Math.max(lo, yBreak.high), hi]);
+      let largest = 0;
+      pieces.forEach(function (piece) { largest = Math.max(largest, piece[1] - piece[0]); });
+      return pieces.filter(function (piece) {
+        const size = piece[1] - piece[0];
+        if (!(size > 1e-9)) return false;
+        const inLower = piece[1] <= yBreak.low + 1e-9;
+        const room = inLower ? (yBreak.low - scale.min) : (scale.max - yBreak.high);
+        // Drop a hair that does not fill its side of the break. Keep a base that
+        // reaches the break, and keep the top of a tall bar.
+        if (room > 0 && size < room * 0.12 && size < largest) return false;
+        return true;
+      });
+    }
+    const cutMarks = new Map();
+    function noteCut(x, edge) {
+      const mark = cutMarks.get(x) || { x: x, low: false, high: false };
+      mark[edge] = true;
+      cutMarks.set(x, mark);
+    }
+    function drawBreakSlash(parent, x, y, width, color, rise) {
+      const slant = rise == null ? 8 : rise;
+      [-2.4, 2.4].forEach(function (dy) {
+        svgEl("line", {
+          x1: x,
+          x2: x + width,
+          y1: y + dy + slant / 2,
+          y2: y + dy - slant / 2,
+          stroke: color,
+          "stroke-width": color === "#ffffff" ? 2.75 : 1.5,
+          "stroke-linecap": "round",
+        }, parent);
+      });
     }
 
     const scroll = el("div", "br-scroll", root);
@@ -1744,12 +2057,13 @@
     const axisWrap = el("div", "br-axis", row, { width: axisW + "px", height: plotH + "px" });
     const axis = svgEl("svg", { width: axisW, height: plotH }, axisWrap);
     if (showTicks) {
-      scale.ticks.forEach(function (tick, index) {
+      axisTicks.forEach(function (tick, index) {
         svgEl("text", {
           x: axisW - 8, y: yOf(tick) + 4, "font-size": 11, fill: MUTED, "font-family": FONT, "text-anchor": "end",
         }, axis).textContent = tickLabels[index];
       });
     }
+    if (yBreak) drawBreakSlash(axis, axisW - 16, (yBreak.yLowEdge + yBreak.yHighEdge) / 2, 11, MUTED);
 
     const svgH = plotH + stepLabelH + groupH;
     const plot = svgEl("svg", {
@@ -1757,12 +2071,13 @@
     }, row);
 
     if (config.br_y_grid !== false) {
-      scale.ticks.forEach(function (tick) {
+      axisTicks.forEach(function (tick) {
+        if (yBreak && tick < yBreak.high - 1e-6) return;
         const y = Math.round(yOf(tick)) + 0.5;
         svgEl("line", { x1: 0, x2: plotW, y1: y, y2: y, stroke: "#E6E8EB", "stroke-width": 1 }, plot);
       });
     }
-    if (scale.min <= 0 && scale.max >= 0) {
+    if (scale.min <= 0 && scale.max >= 0 && !(yBreak && 0 > yBreak.low && 0 < yBreak.high)) {
       const y = Math.round(yOf(0)) + 0.5;
       svgEl("line", { x1: 0, x2: plotW, y1: y, y2: y, stroke: "#C5CAD1", "stroke-width": 1.25 }, plot);
     }
@@ -1787,57 +2102,71 @@
         "data-step": index, class: "br-hit",
       }, plot);
       item.step.segments.forEach(function (segment, segIndex) {
-        if (!(Math.abs(segment.y1 - segment.y0) > 1e-9)) return;
-        const y1 = yOf(segment.y1);
-        const y0 = yOf(segment.y0);
-        const rect = svgEl("rect", {
-          x: item.step.barX,
-          y: Math.min(y0, y1),
-          width: barW,
-          height: Math.max(1, Math.abs(y0 - y1)),
-          fill: segmentColor(item.step, segment, config),
-          "data-step": index,
-          "data-seg": segIndex,
-        }, plot);
-        if (item.step.segments.length > 1) {
-          rect.setAttribute("stroke", "#ffffff");
-          rect.setAttribute("stroke-width", "1");
-        }
-        if (segment.links && segment.links.length) rect.setAttribute("style", "cursor:pointer");
-        const title = svgEl("title", {}, rect);
-        title.textContent = (segment.label || item.step.label) + ": " + (segment.formatted || item.step.valueText || "");
-        if (labelsOn && labelMode !== "totals" && item.step.segments.length > 1) {
-          const inside = segment.formatted || "";
-          const later = item.step.segments.slice(segIndex + 1);
-          let lo = Math.min(segment.y0, segment.y1);
-          let hi = Math.max(segment.y0, segment.y1);
-          later.forEach(function (other) {
-            const olo = Math.min(other.y0, other.y1);
-            const ohi = Math.max(other.y0, other.y1);
-            if (ohi <= lo || olo >= hi) return;
-            if (olo <= lo && ohi >= hi) { hi = lo; return; }
-            if (olo <= lo) lo = Math.min(hi, ohi);
-            else if (ohi >= hi) hi = Math.max(lo, olo);
-            else if ((olo - lo) >= (hi - ohi)) hi = olo;
-            else lo = ohi;
-          });
-          const top = yOf(hi);
-          const bottom = yOf(lo);
-          const band = Math.abs(bottom - top);
-          if (band >= 16 && inside && textWidth(inside, fontSize) <= barW - 6) {
-            const fill = segmentColor(item.step, segment, config);
-            svgEl("text", {
-              x: item.step.barX + barW / 2,
-              y: (top + bottom) / 2 + 4,
-              "font-size": fontSize,
-              fill: isLight(fill) ? TEXT : "#ffffff",
-              "font-family": FONT,
-              "text-anchor": "middle",
-              "pointer-events": "none",
-            }, plot).textContent = inside;
+        const segLo = Math.min(segment.y0, segment.y1);
+        const segHi = Math.max(segment.y0, segment.y1);
+        if (!(segHi - segLo > 1e-9)) return;
+        const fill = segmentColor(item.step, segment, config);
+        barPieces(segLo, segHi).forEach(function (piece) {
+          const y1 = yOf(piece[1], "low");
+          const y0 = yOf(piece[0], "high");
+          const rect = svgEl("rect", {
+            x: item.step.barX,
+            y: Math.min(y0, y1),
+            width: barW,
+            height: Math.max(1, Math.abs(y0 - y1)),
+            fill: fill,
+            "data-step": index,
+            "data-seg": segIndex,
+          }, plot);
+          if (item.step.segments.length > 1) {
+            rect.setAttribute("stroke", "#ffffff");
+            rect.setAttribute("stroke-width", "1");
           }
-        }
+          if (segment.links && segment.links.length) rect.setAttribute("style", "cursor:pointer");
+          const title = svgEl("title", {}, rect);
+          title.textContent = (segment.label || item.step.label) + ": " + (segment.formatted || item.step.valueText || "");
+          if (yBreak && near(piece[1], yBreak.low)) noteCut(item.step.barX, "low");
+          if (yBreak && near(piece[0], yBreak.high)) noteCut(item.step.barX, "high");
+          if (labelsOn && labelMode !== "totals" && item.step.segments.length > 1) {
+            const inside = segment.formatted || "";
+            const later = item.step.segments.slice(segIndex + 1);
+            let lo = piece[0];
+            let hi = piece[1];
+            later.forEach(function (other) {
+              const olo = Math.min(other.y0, other.y1);
+              const ohi = Math.max(other.y0, other.y1);
+              if (ohi <= lo || olo >= hi) return;
+              if (olo <= lo && ohi >= hi) { hi = lo; return; }
+              if (olo <= lo) lo = Math.min(hi, ohi);
+              else if (ohi >= hi) hi = Math.max(lo, olo);
+              else if ((olo - lo) >= (hi - ohi)) hi = olo;
+              else lo = ohi;
+            });
+            const top = yOf(hi);
+            const bottom = yOf(lo);
+            const band = Math.abs(bottom - top);
+            if (band >= 16 && inside && textWidth(inside, fontSize) <= barW - 6) {
+              svgEl("text", {
+                x: item.step.barX + barW / 2,
+                y: (top + bottom) / 2 + 4,
+                "font-size": fontSize,
+                fill: isLight(fill) ? TEXT : "#ffffff",
+                "font-family": FONT,
+                "text-anchor": "middle",
+                "pointer-events": "none",
+              }, plot).textContent = inside;
+            }
+          }
+        });
       });
+    });
+
+    cutMarks.forEach(function (mark) {
+      const y = mark.low && mark.high
+        ? (yBreak.yLowEdge + yBreak.yHighEdge) / 2
+        : (mark.low ? yBreak.yLowEdge : yBreak.yHighEdge);
+      const opening = Math.abs(yBreak.yLowEdge - yBreak.yHighEdge);
+      drawBreakSlash(plot, mark.x, y, barW, "#ffffff", opening + 8);
     });
 
     if (labelsOn) {
@@ -2044,6 +2373,7 @@
         config.br_steps || "",
         config.br_breakdown || "",
         config.br_max_bars || "",
+        config.br_bar_break || "",
         model.measures.map(function (measure) { return measure.name; }).join("|"),
         model.dims.map(function (dim) { return dim.name; }).join("|"),
         model.groups.length,
@@ -2057,6 +2387,7 @@
     _buildModel: buildModel,
     _layoutModel: layoutModel,
     _connectorFits: connectorFits,
+    _axisBreak: resolveAxisBreak,
     _applyValueFormat: applyValueFormat,
     _readFields: readFields,
   });
